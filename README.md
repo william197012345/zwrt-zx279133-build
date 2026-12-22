@@ -1,5 +1,5 @@
 # ZWRT 云编译仓库（SK-D840N / SK-D847N / HX5-9saLite / F7005MV3，ZX279133）
-
+auto wan/lan, but cost only 软件流量卸载, not 硬件流量卸载
 在 GitHub Actions 里按需编译 **fxfall/ZWRT（ImmortalWrt 25.12 + Linux 7.3，target `zte` / 子目标 `zx279133`）** 固件。
 同一个仓库可选 **4 个机型**，跑之前自己勾插件，并可选集成 **有线口 WAN/LAN 盲插**。
 
