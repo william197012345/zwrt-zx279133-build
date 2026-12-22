@@ -1,0 +1,58 @@
+#!/bin/sh
+# 首次开机启用有线口盲插，并补齐 port-blind 依赖的网络结构。
+# 只补缺失项，不覆盖已有的 WAN 配置（sysupgrade 保留配置升级也安全）。
+
+# ---------- 1. 确保 br-lan 是一个 bridge device 段 ----------
+brsec=$(uci -q show network 2>/dev/null | sed -n \
+	-e "s/^network\.\(@device\[[0-9]*\]\)\.name='br-lan'\$/\1/p" \
+	-e "s/^network\.\([A-Za-z0-9_]*\)\.name='br-lan'\$/\1/p" | head -1)
+if [ -z "$brsec" ]; then
+	uci -q set network.brlan=device
+	uci -q set network.brlan.name='br-lan'
+	uci -q set network.brlan.type='bridge'
+	uci -q set network.brlan.vlan_filtering='0'
+	brsec='brlan'
+fi
+
+# ---------- 2. 确保 lan 接口存在并指向 br-lan ----------
+if ! uci -q get network.lan.device >/dev/null 2>&1; then
+	uci -q set network.lan=interface
+	uci -q set network.lan.device='br-lan'
+	uci -q set network.lan.proto='static'
+	uci -q set network.lan.ipaddr='192.168.1.1'
+	uci -q set network.lan.netmask='255.255.255.0'
+	uci -q set network.lan.ip6assign='60'
+fi
+
+# ---------- 3. 确保 wan / wan6 接口存在（已有 PPPoE/静态配置则保持不动） ----------
+if ! uci -q get network.wan.proto >/dev/null 2>&1; then
+	uci -q set network.wan=interface
+	uci -q set network.wan.device='lan4'
+	uci -q set network.wan.proto='dhcp'
+	uci -q set network.wan.metric='10'
+fi
+if ! uci -q get network.wan6.proto >/dev/null 2>&1; then
+	wan_dev=$(uci -q get network.wan.device)
+	[ -n "$wan_dev" ] || wan_dev='lan4'
+	uci -q set network.wan6=interface
+	uci -q set network.wan6.device="$wan_dev"
+	uci -q set network.wan6.proto='dhcpv6'
+fi
+
+# ---------- 4. br-lan 没有端口时初始化：除 WAN 口外其余 lan 口归 LAN ----------
+ports=$(uci -q get "network.${brsec}.ports" | tr -d "'")
+if [ -z "$ports" ]; then
+	wan_dev=$(uci -q get network.wan.device)
+	[ -n "$wan_dev" ] || wan_dev='lan4'
+	for p in lan1 lan2 lan3 lan4; do
+		[ "$p" = "$wan_dev" ] && continue
+		uci -q add_list "network.${brsec}.ports=$p"
+	done
+fi
+
+uci -q commit network
+
+# ---------- 5. 启用并启动盲插服务 ----------
+[ -x /etc/init.d/port-blind ] && /etc/init.d/port-blind enable
+[ -x /etc/init.d/port-blind ] && /etc/init.d/port-blind start >/dev/null 2>&1
+exit 0
