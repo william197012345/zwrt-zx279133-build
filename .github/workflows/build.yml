@@ -1,0 +1,391 @@
+name: Build ZWRT Firmware
+
+# ============================================================================
+# ZX279133 光猫云编译：fxfall/ZWRT@next 源码 + 你的机型 + 自选插件
+# 支持机型：skyworth_sk-d840n / skyworth_sk-d847n / cmdc_hx5-9salite / zte_f7005mv3 等
+#
+# 用法：本仓库 Actions → Build ZWRT Firmware → Run workflow → 勾插件 → 跑
+# 首次约 60~100 分钟（要建 ccache + 全量工具链），之后命中缓存约 15~30 分钟
+#
+# 设计要点：
+#  - 本仓库只放「配置 + 工作流 + 少量 overlay 文件」，不 fork 上游源码；每次现拉 ZWRT next
+#  - 插件通过 configs/plugins/*.config 片段拼接，脚本 scripts/gen-config.sh 负责组装
+#  - 可选 WAN/LAN 盲插（port_blind）：移植自 MIGAO22/F7005MV3-OpenWrt-build 的实测方案
+#  - defconfig 之后逐个断言「我选的包还在」，并检查盲插脚本真的进了 rootfs
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "目标机型（d840n / d847n / hx5-9salite / f7005mv3 同仓库可选）"
+        type: choice
+        required: true
+        default: skyworth_sk-d840n
+        options:
+          - skyworth_sk-d840n
+          - skyworth_sk-d847n
+          - skyworth_sk-d841n
+          - zte_f7005mv3
+          - cmdc_hx5-9salite
+          - star_sg350h
+          - zte_g7615v2
+      passwall:
+        description: "PassWall 档位（standard = Xray/Sing-box/SmartDNS，不含 haproxy）"
+        type: choice
+        required: true
+        default: standard
+        options:
+          - none
+          - standard
+          - full
+      openclash:
+        description: "集成 OpenClash（内置 ruby，固件 +15MB 左右，内存吃紧）"
+        type: boolean
+        default: true
+      istore:
+        description: "集成 iStore 软件中心（会额外拉 linkease/istore 源）"
+        type: boolean
+        default: false
+      adguardhome:
+        description: "集成 AdGuard Home（DNS 去广告；与 OpenClash/PassWall 抢 53 端口）"
+        type: boolean
+        default: false
+      zerotier:
+        description: "集成 ZeroTier 异地组网"
+        type: boolean
+        default: false
+      upnp_wol_ddns:
+        description: "集成 UPnP 端口映射 / 网络唤醒 / DDNS(Cloudflare)"
+        type: boolean
+        default: true
+      diskman:
+        description: "集成 DiskMan 磁盘管理（USB 存储、格式化、SMART）"
+        type: boolean
+        default: true
+      diag_tools:
+        description: "集成 ttyd 网页终端 + iperf3 / tcpdump / htop / nano"
+        type: boolean
+        default: true
+      port_blind:
+        description: "集成 WAN/LAN 有线口盲插（lan1~lan4 任意一口接上游自动变 WAN）"
+        type: boolean
+        default: true
+      initramfs:
+        description: "同时产出 initramfs.itb（内存版，首刷 TFTP 引导与救砖必备）"
+        type: boolean
+        default: true
+      extra_packages:
+        description: "额外包，空格分隔（如 luci-app-mosdns kmod-usb-net-rndis；前缀 ! 表示排除）"
+        type: string
+        default: ""
+      source_ref:
+        description: "ZWRT 源码分支或提交（默认 next 最新）"
+        type: string
+        default: "next"
+      publish_release:
+        description: "发布 Release（关掉则只留 Actions 产物）"
+        type: boolean
+        default: true
+
+  # 想每周自动跟一次上游就取消下面两行注释（北京时间周一 03:30）
+  # schedule:
+  #   - cron: "30 19 * * 0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-zwrt
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ inputs.device }} | passwall=${{ inputs.passwall }} | openclash=${{ inputs.openclash }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      # ccache：按编译器内容而不是 mtime 校验，避免每次 CI 重建工具链后缓存全失效
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 4G
+      # Go 包（xray / sing-box / hysteria 等）多源兜底，CI 上 proxy.golang.org 经常抖
+      GOPROXY: https://proxy.golang.org,https://goproxy.cn,direct
+      ZWRT_DIR: zwrt
+
+    steps:
+      - name: 检出本仓库（只有配置和工作流）
+        uses: actions/checkout@v4
+
+      - name: 腾出磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h /
+
+      - name: 安装编译依赖
+        run: |
+          # runner 镜像自带 Microsoft 源，偶发 403 会把整个 apt-get update 带崩，先摘掉
+          MS_LISTS=$(grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null || true)
+          if [ -n "$MS_LISTS" ]; then sudo rm -f $MS_LISTS; echo "removed: $MS_LISTS"; fi
+          sudo apt-get update -y || { sleep 10; sudo apt-get update -y; }
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: 拉取 ZWRT 源码
+        id: src
+        env:
+          REF: ${{ inputs.source_ref }}
+        run: |
+          git clone --depth=1 -b "$REF" https://github.com/fxfall/ZWRT.git "$ZWRT_DIR"
+          SHA=$(git -C "$ZWRT_DIR" rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "tag=$(echo "${{ inputs.device }}" | tr '_' '-')-${DATE}-${SHA}-r${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      # 必须在 clone 之后恢复：缓存目录就在 zwrt/ 里面
+      # 用 restore + 单独的 save 两步（而不是 actions/cache 的合一版）：
+      #   合一版只在 job 成功时才保存缓存，编译一失败缓存全丢、下次又从头来。
+      #   拆开后下面「保存 ccache 与 dl 下载缓存」用 if: always()，失败也能攒下进度。
+      - name: 恢复 ccache 与 dl 下载缓存
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-${{ inputs.device }}-${{ hashFiles('configs/**', 'scripts/**', 'packages/**', 'files/**') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-${{ inputs.device }}-${{ hashFiles('configs/**', 'scripts/**', 'packages/**', 'files/**') }}-
+            zwrt-${{ inputs.device }}-
+            zwrt-
+
+      - name: 清理 Go 模块缓存（防止半残缓存带毒）
+        run: |
+          # 上一步 cache 恢复的 dl/go-mod-cache 可能是某次网络中断留下的半成品，
+          # 继续用会报 "internal package missing"；模块重新下只花几分钟，换来确定性
+          rm -rf "$ZWRT_DIR/dl/go-mod-cache"
+          echo "dl 缓存条目：$(ls "$ZWRT_DIR/dl" 2>/dev/null | wc -l)"
+
+      - name: 注入 Clash Meta 核心包（仅勾选 OpenClash 时）
+        if: inputs.openclash
+        run: |
+          # OpenClash 的 luci-app-openclash 只带界面，不带 mihomo(Clash.Meta) 核心；
+          # 这里把官方预编译的 aarch64 核心做成独立小包注入源码树，
+          # 编译后直接装到 /etc/openclash/core/clash_meta，开机即用、不依赖路由器联网下载。
+          mkdir -p "$ZWRT_DIR/package/openclash-core-meta"
+          cp packages/openclash-core-meta/Makefile "$ZWRT_DIR/package/openclash-core-meta/Makefile"
+          ls -la "$ZWRT_DIR/package/openclash-core-meta/"
+
+      - name: 注入 WAN/LAN 盲插文件（仅勾选 port_blind 时）
+        if: inputs.port_blind
+        run: |
+          # 文件来自 MIGAO22/F7005MV3-OpenWrt-build 的实测方案：
+          #   /usr/sbin/port-blind            守护进程：检测哪个 lan 口有上游，切成 WAN
+          #   /etc/config/portblind           参数（enabled/mode/probe_timeout/...）
+          #   /etc/init.d/port-blind          procd 服务
+          #   /etc/uci-defaults/99-port-blind 首次开机启用服务并补齐 wan/wan6/br-lan
+          #   /etc/uci-defaults/99-fw-fullcone 关闭 ZTE 默认 fullcone / 硬件卸载（否则 WAN 侧 NAT 异常）
+          #   /etc/config/network             4 口初始布局：lan1~3 归 br-lan，lan4 作 WAN
+          mkdir -p "$ZWRT_DIR/files"
+          cp -a files/port-blind/. "$ZWRT_DIR/files/"
+          chmod +x \
+            "$ZWRT_DIR/files/usr/sbin/port-blind" \
+            "$ZWRT_DIR/files/etc/init.d/port-blind" \
+            "$ZWRT_DIR/files/etc/uci-defaults/99-port-blind" \
+            "$ZWRT_DIR/files/etc/uci-defaults/99-fw-fullcone"
+          find "$ZWRT_DIR/files" -type f -printf '%M %s %p\n'
+
+      - name: 注入 iStore 源（仅勾选时）
+        if: inputs.istore
+        working-directory: zwrt
+        run: |
+          echo >> feeds.conf.default
+          echo 'src-git istore https://github.com/linkease/istore;main' >> feeds.conf.default
+          tail -3 feeds.conf.default
+
+      - name: 更新并安装 feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          if [ "${{ inputs.istore }}" = "true" ]; then
+            ./scripts/feeds install -d y -p istore luci-app-store luci-lib-taskd luci-lib-xterm taskd
+            ls package/feeds/istore/
+          fi
+
+      - name: 把 iStore 包拷进主树（仅勾选时）
+        if: inputs.istore
+        working-directory: zwrt
+        run: |
+          # iStore 走 package/feeds 符号链接时，CONFIG_PACKAGE_luci-app-store 会在
+          # defconfig 阶段被静默裁掉（Kconfig 扫不到 feed 目录里的元数据）。
+          # 实测最稳的做法：拷进 package/ 主树 + 删掉 feed 链接防重复定义
+          mkdir -p package/istore-local
+          cp -a feeds/istore/luci/luci-app-store package/istore-local/
+          cp -a feeds/istore/luci/luci-lib-taskd package/istore-local/
+          cp -a feeds/istore/luci/luci-lib-xterm package/istore-local/
+          cp -a feeds/istore/taskd package/istore-local/ 2>/dev/null || cp -a feeds/istore/luci/taskd package/istore-local/
+          rm -rf package/feeds/istore
+          ls -la package/istore-local/
+
+      - name: 生成 .config（机型 + 基础 + 自选插件）
+        env:
+          INPUT_DEVICE: ${{ inputs.device }}
+          INPUT_PASSWALL: ${{ inputs.passwall }}
+          INPUT_OPENCLASH: ${{ inputs.openclash }}
+          INPUT_ISTORE: ${{ inputs.istore }}
+          INPUT_ADGUARDHOME: ${{ inputs.adguardhome }}
+          INPUT_ZEROTIER: ${{ inputs.zerotier }}
+          INPUT_UPNP_WOL_DDNS: ${{ inputs.upnp_wol_ddns }}
+          INPUT_DISKMAN: ${{ inputs.diskman }}
+          INPUT_DIAG_TOOLS: ${{ inputs.diag_tools }}
+          INPUT_PORT_BLIND: ${{ inputs.port_blind }}
+          INPUT_INITRAMFS: ${{ inputs.initramfs }}
+          INPUT_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+        run: |
+          mkdir -p build
+          bash scripts/gen-config.sh build/seed.config
+          cp build/seed.config zwrt/.config
+          echo "===== 本次 .config 种子 ====="
+          cat build/seed.config
+
+      - name: defconfig 并校验插件没被裁掉
+        working-directory: zwrt
+        run: |
+          # tmp/ 里存着上一次的 Kconfig 扫描结果，不清干净新拷进来的包不会生成配置项
+          rm -rf tmp
+          make defconfig || echo "::warning::make defconfig 非零退出，下一关会逐项核对，缺包直接失败"
+          bash ../scripts/verify-config.sh ../build/seed.config .config
+
+      - name: 预下载源码包
+        working-directory: zwrt
+        run: |
+          make download -j"$(nproc)" || make download -j"$(nproc)" || make download -j1 V=s
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: 编译固件
+        working-directory: zwrt
+        run: |
+          CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          make -j"$(nproc)" || make -j1 V=s
+          CCACHE_DIR="$PWD/.ccache" ccache -s || true
+
+      # 失败也保存：已下载的源码包（dl）和编译缓存（.ccache）下次直接复用
+      - name: 保存 ccache 与 dl 下载缓存（失败也保存）
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-${{ inputs.device }}-${{ hashFiles('configs/**', 'scripts/**', 'packages/**', 'files/**') }}-${{ github.run_id }}
+
+      - name: 收集产物并核对 manifest
+        run: |
+          mkdir -p release
+          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f \
+            \( -name '*.bin' -o -name '*.itb' -o -name '*.tar' -o -name 'sha256sums' \
+               -o -name '*.manifest' -o -name 'profiles.json' -o -name 'config.buildinfo' \) \
+            -exec cp -v {} release/ \;
+          ls -lh release/
+
+          # 关键插件是否真的进了固件
+          MF=$(ls zwrt/bin/targets/zte/zx279133/*.manifest | head -1)
+          fail=0
+          while read -r p; do
+            [ -n "$p" ] || continue
+            if grep -qE "^${p} " "$MF"; then
+              echo "OK      ${p}"
+            else
+              case "$p" in
+                luci-app-passwall|luci-app-openclash|openclash-core-meta|luci-app-store|luci-app-adguardhome|adguardhome|zerotier|zte-wan-ports|kmod-zte-npu)
+                  echo "::error::${p} 不在固件 manifest 里"; fail=1 ;;
+                *)
+                  echo "::warning::${p} 不在 manifest 里（可能被依赖合并或改名，不影响启动）" ;;
+              esac
+            fi
+          done < build/expected-packages.txt
+
+          # 盲插 overlay 文件检查（不是软件包，manifest 里看不到；OpenWrt 构建时会自动把
+          # 源码树顶层 files/ 覆盖进 rootfs，这里确认注入后的覆盖层完整、脚本有执行权限）
+          if [ "${{ inputs.port_blind }}" = "true" ]; then
+            for f in \
+              usr/sbin/port-blind \
+              etc/init.d/port-blind \
+              etc/config/portblind \
+              etc/config/network \
+              etc/uci-defaults/99-port-blind \
+              etc/uci-defaults/99-fw-fullcone; do
+              if [ -f "zwrt/files/$f" ]; then
+                echo "OK files/$f"
+              else
+                echo "::error::zwrt/files/$f 不存在（盲插 overlay 注入不完整）"; fail=1
+              fi
+            done
+            for f in \
+              usr/sbin/port-blind \
+              etc/init.d/port-blind \
+              etc/uci-defaults/99-port-blind \
+              etc/uci-defaults/99-fw-fullcone; do
+              if [ -x "zwrt/files/$f" ]; then
+                echo "OK files/$f 可执行"
+              else
+                echo "::error::zwrt/files/$f 没有执行权限"; fail=1
+              fi
+            done
+          fi
+          exit ${fail}
+
+      - name: 写 Release 说明
+        run: |
+          {
+            echo "## ZWRT ${{ steps.src.outputs.tag }}"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 源码 | \`fxfall/ZWRT@${{ inputs.source_ref }}\` \`${{ steps.src.outputs.sha }}\` |"
+            echo "| 机型 | \`${{ inputs.device }}\` (zte/zx279133) |"
+            echo "| PassWall | ${{ inputs.passwall }} |"
+            echo "| OpenClash | ${{ inputs.openclash }} |"
+            echo "| iStore | ${{ inputs.istore }} |"
+            echo "| AdGuardHome | ${{ inputs.adguardhome }} |"
+            echo "| ZeroTier | ${{ inputs.zerotier }} |"
+            echo "| UPnP/WOL/DDNS | ${{ inputs.upnp_wol_ddns }} |"
+            echo "| DiskMan | ${{ inputs.diskman }} |"
+            echo "| 诊断工具 | ${{ inputs.diag_tools }} |"
+            echo "| WAN/LAN 盲插 | ${{ inputs.port_blind }} |"
+            echo "| initramfs | ${{ inputs.initramfs }} |"
+            echo "| 额外包 | \`${{ inputs.extra_packages }}\` |"
+            echo ""
+            echo "产物：\`*-squashfs-sysupgrade.bin\`（正式固件）、\`*-initramfs.itb\`（内存版/救砖）、\`sha256sums\`、\`*.manifest\`"
+            echo ""
+            echo "刷机提示：先 \`sha256sum\` 核对，再 sysupgrade；首刷/救砖用 initramfs.itb 走 TFTP，\`bootm\` 记得带 FIT 配置号（如 \`#conf@133\`）。"
+          } > build/notes.md
+          cat build/notes.md
+
+      - name: 上传 Actions 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ inputs.device }}-${{ steps.src.outputs.sha }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 15
+
+      - name: 发布 Release
+        if: inputs.publish_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.src.outputs.tag }}
+          name: "ZWRT ${{ inputs.device }} ${{ steps.src.outputs.tag }}"
+          body_path: build/notes.md
+          files: release/*
