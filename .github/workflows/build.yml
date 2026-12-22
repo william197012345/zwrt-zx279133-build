@@ -123,21 +123,51 @@ jobs:
           df -h /
 
       - name: 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          NEEDRESTART_MODE: a
+          APT_LISTCHANGES_FRONTEND: none
         run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND NEEDRESTART_MODE APT_LISTCHANGES_FRONTEND
           # runner 镜像自带 Microsoft 源，偶发 403 会把整个 apt-get update 带崩，先摘掉
           MS_LISTS=$(grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null || true)
           if [ -n "$MS_LISTS" ]; then sudo rm -f $MS_LISTS; echo "removed: $MS_LISTS"; fi
-          sudo apt-get update -y || { sleep 10; sudo apt-get update -y; }
-          sudo apt-get install -y \
-            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
-            gcc-multilib g++-multilib git gperf haveged help2man intltool \
-            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
-            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
-            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
-            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
-            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+
+          # 给 apt 单独加连接超时/重试/锁等待，并用 timeout 包住，避免整个 job 无限挂起
+          APT_OPTS="-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2 -o DPkg::Lock::Timeout=90 -o Dpkg::Use-Pty=0"
+
+          echo ">>> apt-get update"
+          for i in 1 2 3; do
+            if sudo -E timeout --kill-after=10s 180 apt-get $APT_OPTS update; then break; fi
+            if [ "$i" = "3" ]; then echo "::error::apt-get update 连续失败或超时"; exit 1; fi
+            echo "apt-get update 第 $i 次失败/超时，重试..."
+            sleep 10
+          done
+
+          echo ">>> 清理可能被中断的 dpkg 状态"
+          sudo -E dpkg --configure -a || true
+
+          PACKAGES=(
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext
+            gcc-multilib g++-multilib git gperf haveged help2man intltool
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time
             uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+          )
+
+          echo ">>> apt-get install（最多重试 3 次，单次上限 15 分钟）"
+          for i in 1 2 3; do
+            if sudo -E timeout --kill-after=20s 900 apt-get $APT_OPTS install -y "${PACKAGES[@]}"; then break; fi
+            if [ "$i" = "3" ]; then echo "::error::apt-get install 连续失败或超时"; exit 1; fi
+            echo "apt-get install 第 $i 次失败/超时，重试..."
+            sudo -E dpkg --configure -a || true
+            sleep 15
+          done
 
       - name: 拉取 ZWRT 源码
         id: src
