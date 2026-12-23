@@ -19,7 +19,7 @@ if ! uci -q get network.lan.device >/dev/null 2>&1; then
 	uci -q set network.lan=interface
 	uci -q set network.lan.device='br-lan'
 	uci -q set network.lan.proto='static'
-	uci -q set network.lan.ipaddr='192.168.1.1'
+	uci -q set network.lan.ipaddr='192.168.2.1'
 	uci -q set network.lan.netmask='255.255.255.0'
 	uci -q set network.lan.ip6assign='60'
 fi
