@@ -1,0 +1,39 @@
+#!/bin/sh
+# First-boot defaults for zx279133 devices in this repo:
+# - LAN address: 192.168.2.1/24
+# - LuCI/SSH login: root / root
+#
+# Filename starts with 99-zz so it runs AFTER upstream 99-zte-onu-network and
+# 99-port-blind, without touching WAN/LAN port roles or br-lan membership.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+
+ROOT_HASH='$6$ztewtfroot$NU7kllrG/H61kqqyXkboKsobdL7yL0y6J8zGPweOvVXc70w.iJReO6AI7xUTkmKS4ajH6NNK.DK5oZ2fh3e82/'
+
+if [ -f /etc/shadow ]; then
+	if grep -q '^root:' /etc/shadow; then
+		awk -v h="$ROOT_HASH" 'BEGIN { FS=OFS=":" } $1 == "root" { $2=h } { print }' /etc/shadow > /etc/shadow.tmp
+		cat /etc/shadow.tmp > /etc/shadow
+		rm -f /etc/shadow.tmp
+	else
+		echo "root:${ROOT_HASH}:0:99999:7:::" >> /etc/shadow
+	fi
+	chmod 600 /etc/shadow 2>/dev/null
+fi
+
+# Ensure LAN interface exists and uses 192.168.2.1/24; don't touch WAN or ports.
+if ! uci -q get network.lan >/dev/null 2>&1; then
+	uci -q set network.lan=interface
+	uci -q set network.lan.device='br-lan'
+fi
+uci -q set network.lan.proto='static'
+uci -q set network.lan.ipaddr='192.168.2.1'
+uci -q set network.lan.netmask='255.255.255.0'
+uci -q delete network.lan.gateway
+uci -q delete network.lan.dns
+
+# Mark upstream ONU network init as done so it won't reset LAN to 192.168.1.1.
+uci -q set system.@system[0].zte_onu_net_init='1'
+
+uci -q commit network
+uci -q commit system
+exit 0
