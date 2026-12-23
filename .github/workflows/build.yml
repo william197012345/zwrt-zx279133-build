@@ -31,7 +31,7 @@ on:
           - star_sg350h
           - zte_g7615v2
       passwall:
-        description: "PassWall 档位（standard = Xray/Sing-box/SmartDNS，不含 haproxy）"
+        description: "PassWall 档位（standard = 仅 Sing-Box 内核 + SmartDNS，不含 Xray/haproxy）"
         type: choice
         required: true
         default: standard
@@ -215,6 +215,15 @@ jobs:
           cp packages/openclash-core-meta/Makefile "$ZWRT_DIR/package/openclash-core-meta/Makefile"
           ls -la "$ZWRT_DIR/package/openclash-core-meta/"
 
+      - name: 注入默认账号与 LAN 地址（所有机型）
+        run: |
+          # 首启默认 LAN 地址 192.168.2.1/24，LuCI/SSH 账号 root / root
+          # 文件名 99-zz 排在 99-zte-onu-network 和 99-port-blind 之后，不改变盲插端口角色
+          mkdir -p "$ZWRT_DIR/files"
+          cp -a files/common/. "$ZWRT_DIR/files/"
+          chmod +x "$ZWRT_DIR/files/etc/uci-defaults/99-zz-zx279133-defaults"
+          find "$ZWRT_DIR/files/etc" -type f -printf '%M %s %p\n'
+
       - name: 注入 WAN/LAN 盲插文件（仅勾选 port_blind 时）
         if: inputs.port_blind
         run: |
@@ -346,6 +355,34 @@ jobs:
             fi
           done < build/expected-packages.txt
 
+          # PassWall 只保留 Sing-Box 内核，确认没有把 Xray 内核/插件带进固件
+          for p in sing-box; do
+            if grep -qE "^${p} " "$MF"; then
+              echo "OK      ${p}"
+            else
+              echo "::error::${p} 不在固件 manifest 里（PassWall 只保留 Sing-Box 内核）"; fail=1
+            fi
+          done
+          for p in xray-core xray-plugin; do
+            if grep -qE "^${p} " "$MF"; then
+              echo "::error::${p} 不应打包进固件（PassWall 只保留 Sing-Box 内核）"; fail=1
+            else
+              echo "OK      ${p} 未打包"
+            fi
+          done
+
+          # 默认网络/账号 overlay 是否已成功注入源码树
+          if [ -f zwrt/files/etc/uci-defaults/99-zz-zx279133-defaults ]; then
+            echo "OK      默认网络/账号 overlay 已注入"
+          else
+            echo "::error::默认网络/账号 overlay 未注入"; fail=1
+          fi
+          if [ -x zwrt/files/etc/uci-defaults/99-zz-zx279133-defaults ]; then
+            echo "OK      默认网络/账号 overlay 可执行"
+          else
+            echo "::error::默认网络/账号 overlay 没有执行权限"; fail=1
+          fi
+
           # 盲插 overlay 文件检查（不是软件包，manifest 里看不到；OpenWrt 构建时会自动把
           # 源码树顶层 files/ 覆盖进 rootfs，这里确认注入后的覆盖层完整、脚本有执行权限）
           if [ "${{ inputs.port_blind }}" = "true" ]; then
@@ -396,6 +433,8 @@ jobs:
             echo "| WAN/LAN 盲插 | ${{ inputs.port_blind }} |"
             echo "| initramfs | ${{ inputs.initramfs }} |"
             echo "| 额外包 | \`${{ inputs.extra_packages }}\` |"
+            echo "| 默认 LAN | 192.168.2.1/24 |"
+            echo "| 默认账号 | root / root |"
             echo ""
             echo "产物：\`*-squashfs-sysupgrade.bin\`（正式固件）、\`*-initramfs.itb\`（内存版/救砖）、\`sha256sums\`、\`*.manifest\`"
             echo ""
