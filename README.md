@@ -1,7 +1,11 @@
 # ZWRT 云编译仓库（SK-D840N / SK-D847N / HX5-9saLite / F7005MV3，ZX279133）
 auto wan/lan, but cost only 软件流量卸载, not 硬件流量卸载
+
 在 GitHub Actions 里按需编译 **fxfall/ZWRT（ImmortalWrt 25.12 + Linux 7.3，target `zte` / 子目标 `zx279133`）** 固件。
 同一个仓库可选 **4 个机型**，跑之前自己勾插件，并可选集成 **有线口 WAN/LAN 盲插**。
+
+> **固件默认网络与账号**：首启默认 LAN 地址 `192.168.2.1/24`，LuCI / SSH 用户名 `root`，密码 `root`。
+> 由 `files/common/etc/uci-defaults/99-zz-zx279133-defaults` 在首次启动时写入；不会改变盲插的 WAN/LAN 端口角色。
 
 ---
 
@@ -13,7 +17,7 @@ auto wan/lan, but cost only 软件流量卸载, not 硬件流量卸载
 ├── configs/
 │   ├── base.config                         # 公共基础项（target、squashfs、ccache、中文界面）
 │   └── plugins/
-│       ├── passwall-core.config            # PassWall 标准档：Xray / Sing-Box / SmartDNS（不含 haproxy）
+│       ├── passwall-core.config            # PassWall 标准档：仅 Sing-Box 内核 / SmartDNS（不含 Xray、haproxy）
 │       ├── passwall-full.config            # PassWall 全档增量：Hysteria2 / ShadowTLS / Brook
 │       ├── openclash.config                # OpenClash（含 ruby 依赖；配合内置 Clash.Meta 核心）
 │       ├── istore.config                   # iStore 软件中心
@@ -24,10 +28,13 @@ auto wan/lan, but cost only 软件流量卸载, not 硬件流量卸载
 │       ├── diag-tools.config               # ttyd 网页终端 + iperf3 / tcpdump / htop
 │       └── port-blind.config               # WAN/LAN 盲插依赖的 zte-wan-ports / kmod-zte-npu
 ├── files/
+│   ├── common/                             # 所有机型都会注入的默认配置 overlay
+│   │   └── etc/uci-defaults/
+│   │       └── 99-zz-zx279133-defaults    # 首启默认 LAN 192.168.2.1/24、账号 root/root
 │   └── port-blind/                         # 盲插 overlay（勾 port_blind 时才注入 openwrt/files）
 │       ├── usr/sbin/port-blind             # 守护进程：哪个 lan 口有上游就切成 WAN
 │       ├── etc/config/portblind            # 参数：enabled / probe_timeout / ppp_extra / ...
-│       ├── etc/config/network              # 4 口初始布局：lan1~3 归 br-lan，lan4 初始作 WAN
+│       ├── etc/config/network              # 4 口初始布局：lan1~3 归 br-lan，lan4 初始作 WAN，LAN 192.168.2.1
 │       ├── etc/init.d/port-blind           # procd 服务
 │       └── etc/uci-defaults/
 │           ├── 99-port-blind               # 首次开机启用服务、补齐缺失的 wan/wan6/br-lan
@@ -93,7 +100,7 @@ auto wan/lan, but cost only 软件流量卸载, not 硬件流量卸载
 | 输入 | 默认 | 说明 |
 |---|---|---|
 | `device` | `skyworth_sk-d840n` | 目标机型 |
-| `passwall` | `standard` | `none` / `standard`（Xray+Sing-Box+SmartDNS）/ `full`；haproxy、NaiveProxy 默认关闭 |
+| `passwall` | `standard` | `none` / `standard`（仅 Sing-Box 内核 + SmartDNS，不打包 Xray）/ `full`（再加 Hysteria2、ShadowTLS、Brook）；haproxy、NaiveProxy 默认关闭 |
 | `openclash` | `true` | 集成 OpenClash，并内置 Clash.Meta 核心（不再联网下核心） |
 | `istore` | `false` | iStore 软件中心（自动注入 linkease/istore 源） |
 | `adguardhome` | `false` | AdGuard Home（需和 dnsmasq 让出 53 端口） |
@@ -125,7 +132,7 @@ Release（或 Actions artifact）里会有：
 
 刷机前确认 `sha256sum`；首刷/救砖用 `initramfs.itb` 走 TFTP；D840N/D847N 的 `bootm` 记得带 FIT 配置号 `#conf@133`。之后升级只推 `sysupgrade.bin`，不动 bootloader 分区。
 
-盲插首次刷入后：开机等 10~30 秒，把上级网线插到任意一个 LAN 口即可；查看状态用 `/usr/sbin/port-blind status`，日志 `logread | grep port-blind`。
+盲插首次刷入后：开机等 10~30 秒，把上级网线插到任意一个 LAN 口即可；管理地址默认 `http://192.168.2.1`，账号 `root / root`。查看状态用 `/usr/sbin/port-blind status`，日志 `logread | grep port-blind`。
 
 ---
 
